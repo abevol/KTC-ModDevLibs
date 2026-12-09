@@ -4,12 +4,24 @@ on:
   schedule:
     - cron: '0 18 * * *'
   workflow_dispatch:
+    inputs:
+      force_player_release:
+        description: 'Force rebuild and publish player patched BepInEx release'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      BEPINEX_CLI_VERSION: v0.2.0
+      CPP2IL_PATCH_TAG: v2022.1.0-ktc.1
+      CPP2IL_PATCH_ASSET: Cpp2IL-netstandard2.0-asmresolver-6.0.1.zip
+      IL2CPPINTEROP_PATCH_TAG: v1.6.0-ktc.1
+      IL2CPPINTEROP_PATCH_ASSET: Il2CppInterop-net6.0-asmresolver-6.0.1.zip
+      PLAYER_RELEASE_REV: '1'
     permissions:
       contents: write
 
@@ -26,11 +38,12 @@ jobs:
         with:
           dotnet-version: |
             6.0.x
+            8.0.x
             9.0.x
 
       - name: Download DepotDownloader
         run: |
-          curl -sSL -o depotdownloader.zip \
+          curl -fsSL -o depotdownloader.zip \
             "https://github.com/abevol/DepotDownloader/releases/download/v3.4.2/DepotDownloader-linux-x64-v3.4.2.zip"
           unzip -q depotdownloader.zip -d depotdownloader
           chmod +x depotdownloader/DepotDownloader
@@ -50,8 +63,8 @@ jobs:
 
       - name: Download il2cpp-interop-cli
         run: |
-          curl -sSL -o il2cpp-cli.tar.gz \
-            "https://github.com/abevol/BepInEx-CLI/releases/download/v0.1.0/il2cpp-interop-cli-v0.1.0-linux-x64.tar.gz"
+          curl -fsSL -o il2cpp-cli.tar.gz \
+            "https://github.com/abevol/BepInEx-CLI/releases/download/${BEPINEX_CLI_VERSION}/il2cpp-interop-cli-${BEPINEX_CLI_VERSION}-linux-x64.tar.gz"
           mkdir -p il2cpp-cli
           tar -xzf il2cpp-cli.tar.gz -C il2cpp-cli
           chmod +x il2cpp-cli/il2cpp-interop-cli
@@ -123,7 +136,6 @@ jobs:
         env:
           STEAM_ACC: ${{ secrets.STEAM_ACC }}
 
-
       - name: Download Linux Managed files
         id: download-managed
         if: steps.game-check.outputs.game_changed == 'true'
@@ -145,15 +157,23 @@ jobs:
           MANAGED_SRC=$(dirname "$MANAGED_SRC")
           echo "Managed source: $MANAGED_SRC"
 
-          rm -rf BIE6_Mono/Managed/*
-          cp -r "$MANAGED_SRC"/* BIE6_Mono/Managed/
+          rm -rf managed-tmp
+          mkdir -p managed-tmp
+          cp -r "$MANAGED_SRC"/* managed-tmp/
+          assembly-publicizer managed-tmp/Assembly-CSharp.dll
 
-          assembly-publicizer BIE6_Mono/Managed/Assembly-CSharp.dll
+          if [ ! -f "managed-tmp/Assembly-CSharp.dll" ] || [ ! -f "managed-tmp/Assembly-CSharp-publicized.dll" ] || [ ! -f "managed-tmp/UnityEngine.CoreModule.dll" ]; then
+            echo "::error::Managed output validation failed"
+            exit 1
+          fi
+
+          rm -rf BIE6_Mono/Managed
+          mkdir -p BIE6_Mono/Managed
+          mv managed-tmp/* BIE6_Mono/Managed/
 
           echo "Managed files copied: $(ls BIE6_Mono/Managed/ | wc -l) files"
         env:
           STEAM_ACC: ${{ secrets.STEAM_ACC }}
-
 
       - name: Download Windows files and generate interop
         id: generate-interop
@@ -176,16 +196,25 @@ jobs:
           GAME_ROOT=$(dirname "$GAME_ROOT")
           echo "Game root: $GAME_ROOT"
 
-          rm -rf BIE6_IL2CPP/interop/*
+          rm -rf interop-tmp
+          mkdir -p interop-tmp
           ./il2cpp-cli/il2cpp-interop-cli \
             -g "$GAME_ROOT" \
             -m KingdomTwoCrowns \
-            -o BIE6_IL2CPP/interop/
+            -o interop-tmp/
+
+          if [ ! -f "interop-tmp/Assembly-CSharp.dll" ] || [ ! -f "interop-tmp/UnityEngine.CoreModule.dll" ] || [ ! -f "interop-tmp/Haglet-Assembly-CSharp-02.dll" ]; then
+            echo "::error::Generated interop validation failed; preserving existing BIE6_IL2CPP/interop/"
+            exit 1
+          fi
+
+          rm -rf BIE6_IL2CPP/interop
+          mkdir -p BIE6_IL2CPP/interop
+          mv interop-tmp/* BIE6_IL2CPP/interop/
 
           echo "Interop files generated: $(ls BIE6_IL2CPP/interop/ | wc -l) files"
         env:
           STEAM_ACC: ${{ secrets.STEAM_ACC }}
-
 
       - name: Commit game updates
         id: commit-game
@@ -216,72 +245,100 @@ jobs:
           git push
 
       # ============================================================
-      # 阶段二：BepInEx 更新
+      # 阶段二：BepInEx 与自定义补丁更新
       # ============================================================
 
-      - name: Check BepInEx build
+      - name: Check BepInEx build and patch tags
         id: bepinex-check
         run: |
-          HTML=$(curl -sSL "https://builds.bepinex.dev/projects/bepinex_be")
+          HTML=$(curl -sSL "https://builds.bepinex.dev/projects/bepinex_be" || true)
 
-          BUILD_ID=$(echo "$HTML" | grep -oP '<span class="artifact-id">#\K\d+' 2>/dev/null | head -1)
-          COMMIT_HASH=$(echo "$HTML" | grep -oP '<a class="hash-button" href="[^"]+">\K[^<]+' 2>/dev/null | head -1)
-          BUILD_DATE=$(echo "$HTML" | grep -oP '<span class="build-date">\K[^<]+' 2>/dev/null | head -1)
+          BUILD_ID=$(echo "$HTML" | grep -oP '<span class="artifact-id">#\K\d+' 2>/dev/null | head -1 || true)
+          COMMIT_HASH=$(echo "$HTML" | grep -oP '<a class="hash-button" href="[^"]+">\K[^<]+' 2>/dev/null | head -1 || true)
+          BUILD_DATE=$(echo "$HTML" | grep -oP '<span class="build-date">\K[^<]+' 2>/dev/null | head -1 || true)
+          IL2CPP_PATH=$(echo "$HTML" | grep -oP 'href="\K[^"]*' 2>/dev/null | grep 'IL2CPP-win-x64' 2>/dev/null | head -1 || true)
+          MONO_PATH=$(echo "$HTML" | grep -oP 'href="\K[^"]*' 2>/dev/null | grep 'Mono-linux-x64' 2>/dev/null | head -1 || true)
+          CHANGELOG=$(echo "$HTML" | tr '\n' ' ' | grep -oP '<div class="changelog">.*?</div>' | head -1 | sed 's/<[^>]*>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+
+          OLD_BUILD=$(jq -r '.bepinex.buildId' .update-state.json)
+          OLD_HASH=$(jq -r '.bepinex.commitHash' .update-state.json)
+          OLD_DATE=$(jq -r '.bepinex.updatedAt' .update-state.json)
+
+          if [ -z "$BUILD_ID" ] || [ -z "$IL2CPP_PATH" ]; then
+            echo "Fallback to tracked BepInEx #${OLD_BUILD} (${OLD_HASH})"
+            BUILD_ID="$OLD_BUILD"
+            COMMIT_HASH="$OLD_HASH"
+            BUILD_DATE="$OLD_DATE"
+            IL2CPP_URL="https://builds.bepinex.dev/projects/bepinex_be/${OLD_BUILD}/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.${OLD_BUILD}%2B${OLD_HASH}.zip"
+            MONO_URL=""
+            echo "bepinex_changed=false" >> $GITHUB_OUTPUT
+          else
+            IL2CPP_URL="https://builds.bepinex.dev${IL2CPP_PATH}"
+            MONO_URL="https://builds.bepinex.dev${MONO_PATH}"
+            if [ "$BUILD_ID" != "$OLD_BUILD" ]; then
+              echo "bepinex_changed=true" >> $GITHUB_OUTPUT
+            else
+              echo "bepinex_changed=false" >> $GITHUB_OUTPUT
+            fi
+          fi
+
+          OLD_CPP2IL=$(jq -r '.patches.cpp2ilTag // ""' .update-state.json)
+          OLD_INTEROP=$(jq -r '.patches.il2cppInteropTag // ""' .update-state.json)
+          OLD_REV=$(jq -r '.patches.playerReleaseRev // ""' .update-state.json)
+
+          if [ "$CPP2IL_PATCH_TAG" != "$OLD_CPP2IL" ] || [ "$IL2CPPINTEROP_PATCH_TAG" != "$OLD_INTEROP" ] || [ "$PLAYER_RELEASE_REV" != "$OLD_REV" ]; then
+            echo "patches_changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "patches_changed=false" >> $GITHUB_OUTPUT
+          fi
 
           echo "build_id=$BUILD_ID" >> $GITHUB_OUTPUT
           echo "commit_hash=$COMMIT_HASH" >> $GITHUB_OUTPUT
           echo "build_date=$BUILD_DATE" >> $GITHUB_OUTPUT
-
-          IL2CPP_PATH=$(echo "$HTML" | grep -oP 'href="\K[^"]*' 2>/dev/null | grep 'IL2CPP-win-x64' 2>/dev/null | head -1)
-          MONO_PATH=$(echo "$HTML" | grep -oP 'href="\K[^"]*' 2>/dev/null | grep 'Mono-linux-x64' 2>/dev/null | head -1)
-
-          echo "il2cpp_url=https://builds.bepinex.dev${IL2CPP_PATH}" >> $GITHUB_OUTPUT
-          echo "mono_url=https://builds.bepinex.dev${MONO_PATH}" >> $GITHUB_OUTPUT
-
-          CHANGELOG=$(echo "$HTML" | tr '\n' ' ' | grep -oP '<div class="changelog">.*?</div>' | head -1 | sed 's/<[^>]*>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+          echo "il2cpp_url=$IL2CPP_URL" >> $GITHUB_OUTPUT
+          echo "mono_url=$MONO_URL" >> $GITHUB_OUTPUT
           echo "changelog<<CHANGELOG_EOF" >> $GITHUB_OUTPUT
           echo "$CHANGELOG" >> $GITHUB_OUTPUT
           echo "CHANGELOG_EOF" >> $GITHUB_OUTPUT
 
-          OLD_BUILD=$(jq -r '.bepinex.buildId' .update-state.json)
-          echo "Old build: $OLD_BUILD"
-          echo "New build: $BUILD_ID"
-
-          if [ "$BUILD_ID" != "$OLD_BUILD" ] && [ -n "$BUILD_ID" ]; then
-            if [ -z "$IL2CPP_PATH" ] && [ -z "$MONO_PATH" ]; then
-              echo "BepInEx build #$BUILD_ID detected but artifact URLs could not be extracted. Skipping."
-              echo "bepinex_changed=false" >> $GITHUB_OUTPUT
-            else
-              echo "bepinex_changed=true" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "bepinex_changed=false" >> $GITHUB_OUTPUT
-          fi
-
       - name: Download and update IL2CPP core
         id: update-il2cpp-core
-        if: steps.bepinex-check.outputs.bepinex_changed == 'true'
+        if: |
+          steps.bepinex-check.outputs.bepinex_changed == 'true' ||
+          steps.bepinex-check.outputs.patches_changed == 'true' ||
+          github.event.inputs.force_player_release == 'true'
         continue-on-error: true
         run: |
-          curl -sSL "${{ steps.bepinex-check.outputs.il2cpp_url }}" -o il2cpp.zip
-          mkdir -p il2cpp-extract
-          unzip -qo il2cpp.zip "BepInEx/core/*" -d il2cpp-extract/
+          curl -fsSL "${{ steps.bepinex-check.outputs.il2cpp_url }}" -o il2cpp.zip
+          rm -rf il2cpp-full
+          mkdir -p il2cpp-full
+          unzip -qo il2cpp.zip -d il2cpp-full/
 
-          rm -rf BIE6_IL2CPP/core/*
-          cp -r il2cpp-extract/BepInEx/core/* BIE6_IL2CPP/core/
+          if [ ! -d "il2cpp-full/BepInEx/core" ]; then
+            echo "::error::BepInEx/core missing from downloaded archive"
+            exit 1
+          fi
+
+          rm -rf BIE6_IL2CPP/core
+          mkdir -p BIE6_IL2CPP/core
+          cp -r il2cpp-full/BepInEx/core/* BIE6_IL2CPP/core/
 
           echo "IL2CPP core files: $(ls BIE6_IL2CPP/core/ | wc -l) files"
 
       - name: Download and update Mono core
         id: update-mono-core
-        if: steps.bepinex-check.outputs.bepinex_changed == 'true'
+        if: |
+          steps.bepinex-check.outputs.bepinex_changed == 'true' &&
+          steps.bepinex-check.outputs.mono_url != ''
         continue-on-error: true
         run: |
-          curl -sSL "${{ steps.bepinex-check.outputs.mono_url }}" -o mono.zip
+          curl -fsSL "${{ steps.bepinex-check.outputs.mono_url }}" -o mono.zip
+          rm -rf mono-extract
           mkdir -p mono-extract
           unzip -qo mono.zip "BepInEx/core/*" -d mono-extract/
 
-          rm -rf BIE6_Mono/core/*
+          rm -rf BIE6_Mono/core
+          mkdir -p BIE6_Mono/core
           cp -r mono-extract/BepInEx/core/* BIE6_Mono/core/
 
           echo "Mono core files: $(ls BIE6_Mono/core/ | wc -l) files"
@@ -289,35 +346,51 @@ jobs:
       - name: Apply custom patches (Cpp2IL + Il2CppInterop)
         id: apply-custom-patches
         if: |
-          steps.bepinex-check.outputs.bepinex_changed == 'true' &&
+          (steps.bepinex-check.outputs.bepinex_changed == 'true' ||
+           steps.bepinex-check.outputs.patches_changed == 'true' ||
+           github.event.inputs.force_player_release == 'true') &&
           steps.update-il2cpp-core.outcome == 'success'
         run: |
-          echo "::group::Apply Cpp2IL custom patch"
-          curl -sSL "https://github.com/abevol/Cpp2IL/releases/download/v2022.1.0-asmresolver-beta.5/Cpp2IL-net6.0-asmresolver-beta.5.zip" -o cpp2il-patch.zip
-          unzip -qo cpp2il-patch.zip -d BIE6_IL2CPP/core/
-          echo "Cpp2IL patch applied"
+          echo "::group::Download Cpp2IL custom patch"
+          curl -fsSL "https://github.com/abevol/Cpp2IL/releases/download/${CPP2IL_PATCH_TAG}/${CPP2IL_PATCH_ASSET}" -o cpp2il-patch.zip
           echo "::endgroup::"
 
-          echo "::group::Apply Il2CppInterop custom patch"
-          curl -sSL "https://github.com/abevol/Il2CppInterop/releases/download/v1.5.1-improve-genericmethod-signatures/Il2CppInterop-v1.5.1-net6.0.zip" -o il2cppinterop-patch.zip
-          unzip -qo il2cppinterop-patch.zip -d BIE6_IL2CPP/core/
-          echo "Il2CppInterop patch applied"
+          echo "::group::Download Il2CppInterop custom patch"
+          curl -fsSL "https://github.com/abevol/Il2CppInterop/releases/download/${IL2CPPINTEROP_PATCH_TAG}/${IL2CPPINTEROP_PATCH_ASSET}" -o il2cppinterop-patch.zip
           echo "::endgroup::"
 
-          echo "Patches applied to BIE6_IL2CPP/core/"
+          for target_dir in "BIE6_IL2CPP/core" "il2cpp-full/BepInEx/core"; do
+            unzip -qo cpp2il-patch.zip -d "$target_dir/"
+            unzip -qo il2cppinterop-patch.zip -d "$target_dir/"
+            rm -f "$target_dir"/*.deps.json "$target_dir"/System.*.dll "$target_dir"/Il2CppInterop.StructGenerator.dll
+
+            for req in Cpp2IL.Core.dll LibCpp2IL.dll AsmResolver.DotNet.dll Il2CppInterop.Runtime.dll TerraFX.Interop.Windows.dll; do
+              if [ ! -f "$target_dir/$req" ]; then
+                echo "::error::Missing expected patched DLL $req in $target_dir"
+                exit 1
+              fi
+            done
+          done
+
+          echo "Patches applied to BIE6_IL2CPP/core/ and il2cpp-full/BepInEx/core/"
 
       - name: Commit BepInEx updates
         id: commit-bepinex
         if: |
-          steps.bepinex-check.outputs.bepinex_changed == 'true' &&
-          (steps.update-il2cpp-core.outcome == 'success' || steps.update-mono-core.outcome == 'success')
+          (steps.bepinex-check.outputs.bepinex_changed == 'true' ||
+           steps.bepinex-check.outputs.patches_changed == 'true') &&
+          (steps.update-il2cpp-core.outcome == 'success' || steps.update-mono-core.outcome == 'success') &&
+          (steps.apply-custom-patches.outcome == 'success' || steps.apply-custom-patches.outcome == 'skipped')
         env:
           CHANGELOG: ${{ steps.bepinex-check.outputs.changelog }}
         run: |
           jq --arg id "${{ steps.bepinex-check.outputs.build_id }}" \
              --arg hash "${{ steps.bepinex-check.outputs.commit_hash }}" \
              --arg date "${{ steps.bepinex-check.outputs.build_date }}" \
-             '.bepinex.buildId = $id | .bepinex.commitHash = $hash | .bepinex.updatedAt = $date' \
+             --arg c2i "$CPP2IL_PATCH_TAG" \
+             --arg ici "$IL2CPPINTEROP_PATCH_TAG" \
+             --arg rev "$PLAYER_RELEASE_REV" \
+             '.bepinex.buildId = $id | .bepinex.commitHash = $hash | .bepinex.updatedAt = $date | .patches.cpp2ilTag = $c2i | .patches.il2cppInteropTag = $ici | .patches.playerReleaseRev = $rev' \
              .update-state.json > .update-state.tmp && mv .update-state.tmp .update-state.json
 
           git config user.name "github-actions[bot]"
@@ -334,7 +407,67 @@ jobs:
           COMMIT_HASH="${{ steps.bepinex-check.outputs.commit_hash }}"
           BUILD_DATE="${{ steps.bepinex-check.outputs.build_date }}"
 
-          git commit -m "$(printf 'chore: update BepInEx BE to #%s (%s)\n\n- Build date: %s\n- %s' \
-            "$BUILD_ID" "$COMMIT_HASH" "$BUILD_DATE" "$CHANGELOG")"
+          if [ "${{ steps.bepinex-check.outputs.bepinex_changed }}" = "true" ]; then
+            git commit -m "$(printf 'chore: update BepInEx BE to #%s (%s)\n\n- Build date: %s\n- %s' \
+              "$BUILD_ID" "$COMMIT_HASH" "$BUILD_DATE" "$CHANGELOG")"
+          else
+            git commit -m "chore: update KTC patches (Cpp2IL ${CPP2IL_PATCH_TAG}, Il2CppInterop ${IL2CPPINTEROP_PATCH_TAG})"
+          fi
 
           git push
+
+      # ============================================================
+      # 阶段三：发布玩家用 BepInEx 修复版 Release
+      # ============================================================
+
+      - name: Publish player patched BepInEx release
+        id: publish-player-release
+        if: steps.apply-custom-patches.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUILD_ID="${{ steps.bepinex-check.outputs.build_id }}"
+          COMMIT_HASH="${{ steps.bepinex-check.outputs.commit_hash }}"
+          ZIP_NAME="BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.${BUILD_ID}+${COMMIT_HASH}-KTC-Fix.zip"
+          TAG_NAME="bepinex-be.${BUILD_ID}-ktc.${PLAYER_RELEASE_REV}"
+
+          (cd il2cpp-full && zip -rq "../${ZIP_NAME}" .)
+          SHA256=$(sha256sum "${ZIP_NAME}" | awk '{print $1}')
+
+          cat > player-release-notes.md <<EOF
+          ## BepInEx for Kingdom Two Crowns (Windows x64 IL2CPP 修复版)
+
+          基于官方 **BepInEx 6.0.0-be.${BUILD_ID}** (\`${COMMIT_HASH}\`) 构建，已内置适用于《王国：两位君主》（Unity 6 / 6000.3+）的自定义修补程序集。
+
+          ### 修复内容
+          - **Cpp2IL (\`${CPP2IL_PATCH_TAG}\`)**: 支持 IL2CPP Metadata v39+，修复 \`Haglet-Assembly-CSharp-02.dll\` 中属性元数据缺失导致的 \`Il2CppPropertyDefinition.get_RawPropertyType()\` 空引用崩溃。
+          - **Il2CppInterop (\`${IL2CPPINTEROP_PATCH_TAG}\`)**: 同步上游 Unity 6000.3+ 结构体与修复（对齐 \`AsmResolver 6.0.1\`），附带 \`GenericMethod::GetMethod\` 签名增强及 BepInEx #${BUILD_ID} 二进制兼容适配。
+
+          ### 安装说明
+          1. 下载下方 \`${ZIP_NAME}\`。
+          2. 若游戏目录中存在旧版 \`BepInEx/core\` 与 \`BepInEx/interop\`，请先删除这两个文件夹（保留 \`plugins\` 和 \`config\`）。
+          3. 将压缩包内所有文件解压覆盖到游戏根目录（与 \`KingdomTwoCrowns.exe\` 同级）。
+          4. 启动游戏，等待首次自动生成 \`BepInEx/interop\` 完成即可。
+
+          ---
+
+          ## Patched BepInEx for Kingdom Two Crowns (Windows x64 IL2CPP)
+
+          Built on upstream **BepInEx 6.0.0-be.${BUILD_ID}** (\`${COMMIT_HASH}\`) with custom runtime patches for *Kingdom Two Crowns* (Unity 6 / 6000.3+).
+
+          ### Included Patches
+          - **Cpp2IL (\`${CPP2IL_PATCH_TAG}\`)**: Supports IL2CPP Metadata v39+ and adds null-safety guards for \`Il2CppPropertyDefinition.RawPropertyType\` / \`AsmResolverAssemblyPopulator\`.
+          - **Il2CppInterop (\`${IL2CPPINTEROP_PATCH_TAG}\`)**: Synced with upstream Unity 6000.3+ fixes (\`AsmResolver 6.0.1\`), \`GenericMethod::GetMethod\` signatures, and BepInEx #${BUILD_ID} compatibility shim.
+
+          ### Checksum (SHA256)
+          \`${SHA256}\`  \`${ZIP_NAME}\`
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${ZIP_NAME}" --clobber
+            gh release edit "$TAG_NAME" --notes-file player-release-notes.md
+          else
+            gh release create "$TAG_NAME" "${ZIP_NAME}" \
+              --title "BepInEx 6.0.0-be.${BUILD_ID} KTC Fix (ktc.${PLAYER_RELEASE_REV})" \
+              --notes-file player-release-notes.md
+          fi
