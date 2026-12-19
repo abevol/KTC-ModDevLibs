@@ -106,19 +106,29 @@ jobs:
           echo "Windows exit code: $WINDOWS_RC"
           echo "::endgroup::"
 
-          if [ $LINUX_RC -ne 0 ] && [ $WINDOWS_RC -ne 0 ]; then
-            echo "Both Linux and Windows DepotDownloader failed. Skipping game update."
-            echo "game_changed=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
           LINUX_MANIFEST=$(grep -oP 'Manifest \K\d+' /tmp/dd-linux.txt || true)
           WINDOWS_MANIFEST=$(grep -oP 'Manifest \K\d+' /tmp/dd-windows.txt || true)
           LINUX_TIME=$(grep -oP 'Manifest \d+ \(\K[^)]+' /tmp/dd-linux.txt || true)
+          WINDOWS_TIME=$(grep -oP 'Manifest \d+ \(\K[^)]+' /tmp/dd-windows.txt || true)
 
+          if [ -z "$LINUX_MANIFEST" ] || [ -z "$WINDOWS_MANIFEST" ]; then
+            if grep -Eiq 'Access token was rejected|Unable to get steam3 credentials|No saved login token|InitializeSteam failed' /tmp/dd-linux.txt /tmp/dd-windows.txt; then
+              echo "::error::Steam authentication failed (token may be expired). Refresh GitHub Secret STEAM_ACCOUNT_CONFIG."
+            else
+              echo "::error::DepotDownloader failed to fetch game manifest (linux_rc=${LINUX_RC}, windows_rc=${WINDOWS_RC}, linux_manifest='${LINUX_MANIFEST}', windows_manifest='${WINDOWS_MANIFEST}')."
+            fi
+            echo "game_check_failed=true" >> $GITHUB_OUTPUT
+            echo "game_changed=false" >> $GITHUB_OUTPUT
+            echo "linux_changed=false" >> $GITHUB_OUTPUT
+            echo "windows_changed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "game_check_failed=false" >> $GITHUB_OUTPUT
           echo "linux_manifest=$LINUX_MANIFEST" >> $GITHUB_OUTPUT
           echo "windows_manifest=$WINDOWS_MANIFEST" >> $GITHUB_OUTPUT
           echo "linux_time=$LINUX_TIME" >> $GITHUB_OUTPUT
+          echo "windows_time=$WINDOWS_TIME" >> $GITHUB_OUTPUT
 
           OLD_LINUX=$(jq -r '.game.linuxManifestId' .update-state.json)
           OLD_WINDOWS=$(jq -r '.game.windowsManifestId' .update-state.json)
@@ -128,7 +138,19 @@ jobs:
           echo "Old Windows manifest: $OLD_WINDOWS"
           echo "New Windows manifest: $WINDOWS_MANIFEST"
 
-          if [ "$LINUX_MANIFEST" != "$OLD_LINUX" ] || [ "$WINDOWS_MANIFEST" != "$OLD_WINDOWS" ]; then
+          LINUX_CHANGED=false
+          WINDOWS_CHANGED=false
+          if [ "$LINUX_MANIFEST" != "$OLD_LINUX" ]; then
+            LINUX_CHANGED=true
+          fi
+          if [ "$WINDOWS_MANIFEST" != "$OLD_WINDOWS" ]; then
+            WINDOWS_CHANGED=true
+          fi
+
+          echo "linux_changed=$LINUX_CHANGED" >> $GITHUB_OUTPUT
+          echo "windows_changed=$WINDOWS_CHANGED" >> $GITHUB_OUTPUT
+
+          if [ "$LINUX_CHANGED" = "true" ] || [ "$WINDOWS_CHANGED" = "true" ]; then
             echo "game_changed=true" >> $GITHUB_OUTPUT
           else
             echo "game_changed=false" >> $GITHUB_OUTPUT
@@ -138,7 +160,7 @@ jobs:
 
       - name: Download Linux Managed files
         id: download-managed
-        if: steps.game-check.outputs.game_changed == 'true'
+        if: steps.game-check.outputs.linux_changed == 'true'
         continue-on-error: true
         run: |
           ./depotdownloader/DepotDownloader \
@@ -177,7 +199,7 @@ jobs:
 
       - name: Download Windows files and generate interop
         id: generate-interop
-        if: steps.game-check.outputs.game_changed == 'true'
+        if: steps.game-check.outputs.windows_changed == 'true'
         continue-on-error: true
         run: |
           ./depotdownloader/DepotDownloader \
@@ -222,11 +244,25 @@ jobs:
           steps.game-check.outputs.game_changed == 'true' &&
           (steps.download-managed.outcome == 'success' || steps.generate-interop.outcome == 'success')
         run: |
-          jq --arg lm "${{ steps.game-check.outputs.linux_manifest }}" \
-             --arg wm "${{ steps.game-check.outputs.windows_manifest }}" \
-             --arg lt "${{ steps.game-check.outputs.linux_time }}" \
-             '.game.linuxManifestId = $lm | .game.windowsManifestId = $wm | .game.updatedAt = $lt' \
-             .update-state.json > .update-state.tmp && mv .update-state.tmp .update-state.json
+          if [ "${{ steps.download-managed.outcome }}" = "success" ]; then
+            jq --arg lm "${{ steps.game-check.outputs.linux_manifest }}" \
+               --arg lt "${{ steps.game-check.outputs.linux_time }}" \
+               '.game.linuxManifestId = $lm | .game.updatedAt = $lt' \
+               .update-state.json > .update-state.tmp && mv .update-state.tmp .update-state.json
+          fi
+
+          if [ "${{ steps.generate-interop.outcome }}" = "success" ]; then
+            if [ "${{ steps.download-managed.outcome }}" = "success" ]; then
+              jq --arg wm "${{ steps.game-check.outputs.windows_manifest }}" \
+                 '.game.windowsManifestId = $wm' \
+                 .update-state.json > .update-state.tmp && mv .update-state.tmp .update-state.json
+            else
+              jq --arg wm "${{ steps.game-check.outputs.windows_manifest }}" \
+                 --arg wt "${{ steps.game-check.outputs.windows_time }}" \
+                 '.game.windowsManifestId = $wm | .game.updatedAt = $wt' \
+                 .update-state.json > .update-state.tmp && mv .update-state.tmp .update-state.json
+            fi
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -238,8 +274,8 @@ jobs:
             exit 0
           fi
 
-          LINUX_ID="${{ steps.game-check.outputs.linux_manifest }}"
-          WINDOWS_ID="${{ steps.game-check.outputs.windows_manifest }}"
+          LINUX_ID=$(jq -r '.game.linuxManifestId' .update-state.json)
+          WINDOWS_ID=$(jq -r '.game.windowsManifestId' .update-state.json)
           git commit -m "chore: update game deps to manifest linux/${LINUX_ID}, win/${WINDOWS_ID}"
 
           git push
@@ -265,7 +301,7 @@ jobs:
           OLD_DATE=$(jq -r '.bepinex.updatedAt' .update-state.json)
 
           if [ -z "$BUILD_ID" ] || [ -z "$IL2CPP_PATH" ]; then
-            echo "Fallback to tracked BepInEx #${OLD_BUILD} (${OLD_HASH})"
+            echo "::warning::Failed to scrape builds.bepinex.dev; fallback to tracked BepInEx #${OLD_BUILD} (${OLD_HASH})"
             BUILD_ID="$OLD_BUILD"
             COMMIT_HASH="$OLD_HASH"
             BUILD_DATE="$OLD_DATE"
@@ -470,4 +506,38 @@ jobs:
             gh release create "$TAG_NAME" "${ZIP_NAME}" \
               --title "BepInEx 6.0.0-be.${BUILD_ID} KTC Fix (ktc.${PLAYER_RELEASE_REV})" \
               --notes-file player-release-notes.md
+          fi
+
+      # ============================================================
+      # 健康检查：汇总此前被容错跳过的失败信号
+      # ============================================================
+
+      - name: Verify workflow health
+        if: ${{ !cancelled() }}
+        run: |
+          FAILED=0
+
+          if [ "${{ steps.game-check.outputs.game_check_failed }}" = "true" ]; then
+            echo "::error::Game manifest check failed."
+            FAILED=1
+          fi
+          if [ "${{ steps.download-managed.outcome }}" = "failure" ]; then
+            echo "::error::Download Linux Managed files step failed."
+            FAILED=1
+          fi
+          if [ "${{ steps.generate-interop.outcome }}" = "failure" ]; then
+            echo "::error::Download Windows files and generate interop step failed."
+            FAILED=1
+          fi
+          if [ "${{ steps.update-il2cpp-core.outcome }}" = "failure" ]; then
+            echo "::error::Download and update IL2CPP core step failed."
+            FAILED=1
+          fi
+          if [ "${{ steps.update-mono-core.outcome }}" = "failure" ]; then
+            echo "::error::Download and update Mono core step failed."
+            FAILED=1
+          fi
+
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
           fi
