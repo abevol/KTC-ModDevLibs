@@ -11,7 +11,7 @@
   },
   "patches": {
     "cpp2ilTag": "v2022.1.0-ktc.1",
-    "il2cppInteropTag": "v1.6.0-ktc.1",
-    "playerReleaseRev": "1"
+    "il2cppInteropTag": "v1.6.0-ktc.2",
+    "playerReleaseRev": "2"
   }
 }
