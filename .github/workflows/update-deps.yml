@@ -10,6 +10,11 @@ on:
         required: false
         type: boolean
         default: false
+      promote_latest:
+        description: 'Promote player patched BepInEx release to Latest (only after real-game cold boot verification)'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   update:
@@ -17,6 +22,8 @@ jobs:
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
       BEPINEX_CLI_VERSION: v0.2.0
+      BEPINEX_BUILD_ID: '794'
+      BEPINEX_COMMIT_HASH: '54792c7'
       CPP2IL_PATCH_TAG: v2022.1.0-ktc.1
       CPP2IL_PATCH_ASSET: Cpp2IL-netstandard2.0-asmresolver-6.0.1.zip
       IL2CPPINTEROP_PATCH_TAG: v1.6.0-ktc.2
@@ -24,6 +31,7 @@ jobs:
       PLAYER_RELEASE_REV: '2'
     permissions:
       contents: write
+      issues: write
 
     steps:
       # ============================================================
@@ -289,33 +297,55 @@ jobs:
         run: |
           HTML=$(curl -sSL "https://builds.bepinex.dev/projects/bepinex_be" || true)
 
-          BUILD_ID=$(echo "$HTML" | grep -oP '<span class="artifact-id">#\K\d+' 2>/dev/null | head -1 || true)
-          COMMIT_HASH=$(echo "$HTML" | grep -oP '<a class="hash-button" href="[^"]+">\K[^<]+' 2>/dev/null | head -1 || true)
-          BUILD_DATE=$(echo "$HTML" | grep -oP '<span class="build-date">\K[^<]+' 2>/dev/null | head -1 || true)
-          IL2CPP_PATH=$(echo "$HTML" | grep -oP 'href="\K[^"]*' 2>/dev/null | grep 'IL2CPP-win-x64' 2>/dev/null | head -1 || true)
-          MONO_PATH=$(echo "$HTML" | grep -oP 'href="\K[^"]*' 2>/dev/null | grep 'Mono-linux-x64' 2>/dev/null | head -1 || true)
-          CHANGELOG=$(echo "$HTML" | tr '\n' ' ' | grep -oP '<div class="changelog">.*?</div>' | head -1 | sed 's/<[^>]*>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+          UPSTREAM_BUILD_ID=$(echo "$HTML" | grep -oP '<span class="artifact-id">#\K\d+' 2>/dev/null | head -1 || true)
+          UPSTREAM_COMMIT_HASH=$(echo "$HTML" | grep -oP '<a class="hash-button" href="[^"]+">\K[^<]+' 2>/dev/null | head -1 || true)
+          UPSTREAM_BUILD_DATE=$(echo "$HTML" | grep -oP '<span class="build-date">\K[^<]+' 2>/dev/null | head -1 || true)
+          UPSTREAM_CHANGELOG=$(echo "$HTML" | tr '\n' ' ' | grep -oP '<div class="changelog">.*?</div>' | head -1 | sed 's/<[^>]*>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
 
           OLD_BUILD=$(jq -r '.bepinex.buildId' .update-state.json)
           OLD_HASH=$(jq -r '.bepinex.commitHash' .update-state.json)
           OLD_DATE=$(jq -r '.bepinex.updatedAt' .update-state.json)
 
-          if [ -z "$BUILD_ID" ] || [ -z "$IL2CPP_PATH" ]; then
-            echo "::warning::Failed to scrape builds.bepinex.dev; fallback to tracked BepInEx #${OLD_BUILD} (${OLD_HASH})"
-            BUILD_ID="$OLD_BUILD"
-            COMMIT_HASH="$OLD_HASH"
-            BUILD_DATE="$OLD_DATE"
-            IL2CPP_URL="https://builds.bepinex.dev/projects/bepinex_be/${OLD_BUILD}/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.${OLD_BUILD}%2B${OLD_HASH}.zip"
-            MONO_URL=""
-            echo "bepinex_changed=false" >> $GITHUB_OUTPUT
-          else
-            IL2CPP_URL="https://builds.bepinex.dev${IL2CPP_PATH}"
-            MONO_URL="https://builds.bepinex.dev${MONO_PATH}"
-            if [ "$BUILD_ID" != "$OLD_BUILD" ]; then
-              echo "bepinex_changed=true" >> $GITHUB_OUTPUT
+          UPSTREAM_NEWER=false
+          if [ -z "$UPSTREAM_BUILD_ID" ]; then
+            echo "::warning::Failed to scrape builds.bepinex.dev; skipping upstream build notification."
+          elif [ "$UPSTREAM_BUILD_ID" != "$BEPINEX_BUILD_ID" ]; then
+            if [[ "$UPSTREAM_BUILD_ID" =~ ^[0-9]+$ ]] && [[ "$BEPINEX_BUILD_ID" =~ ^[0-9]+$ ]]; then
+              if [ "$UPSTREAM_BUILD_ID" -gt "$BEPINEX_BUILD_ID" ]; then
+                UPSTREAM_NEWER=true
+              fi
             else
-              echo "bepinex_changed=false" >> $GITHUB_OUTPUT
+              UPSTREAM_NEWER=true
             fi
+          fi
+
+          if [ "$UPSTREAM_NEWER" = "true" ]; then
+            echo "Upstream BepInEx BE #${UPSTREAM_BUILD_ID} (${UPSTREAM_COMMIT_HASH}) is newer than locked #${BEPINEX_BUILD_ID} (${BEPINEX_COMMIT_HASH})."
+          fi
+
+          BUILD_ID="$BEPINEX_BUILD_ID"
+          COMMIT_HASH="$BEPINEX_COMMIT_HASH"
+          IL2CPP_URL="https://builds.bepinex.dev/projects/bepinex_be/${BUILD_ID}/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.${BUILD_ID}%2B${COMMIT_HASH}.zip"
+          MONO_URL="https://builds.bepinex.dev/projects/bepinex_be/${BUILD_ID}/BepInEx-Unity.Mono-linux-x64-6.0.0-be.${BUILD_ID}%2B${COMMIT_HASH}.zip"
+
+          if [ "$UPSTREAM_BUILD_ID" = "$BUILD_ID" ] && [ -n "$UPSTREAM_BUILD_DATE" ]; then
+            BUILD_DATE="$UPSTREAM_BUILD_DATE"
+          elif [ "$OLD_BUILD" = "$BUILD_ID" ] && [ "$OLD_HASH" = "$COMMIT_HASH" ]; then
+            BUILD_DATE="$OLD_DATE"
+          else
+            BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          fi
+
+          if [ "$UPSTREAM_BUILD_ID" = "$BUILD_ID" ]; then
+            CHANGELOG="$UPSTREAM_CHANGELOG"
+          else
+            CHANGELOG=""
+          fi
+
+          if [ "$BUILD_ID" != "$OLD_BUILD" ] || [ "$COMMIT_HASH" != "$OLD_HASH" ]; then
+            echo "bepinex_changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "bepinex_changed=false" >> $GITHUB_OUTPUT
           fi
 
           OLD_CPP2IL=$(jq -r '.patches.cpp2ilTag // ""' .update-state.json)
@@ -328,6 +358,14 @@ jobs:
             echo "patches_changed=false" >> $GITHUB_OUTPUT
           fi
 
+          echo "upstream_bepinex_newer=$UPSTREAM_NEWER" >> $GITHUB_OUTPUT
+          echo "upstream_build_id=$UPSTREAM_BUILD_ID" >> $GITHUB_OUTPUT
+          echo "upstream_commit_hash=$UPSTREAM_COMMIT_HASH" >> $GITHUB_OUTPUT
+          echo "upstream_build_date=$UPSTREAM_BUILD_DATE" >> $GITHUB_OUTPUT
+          echo "upstream_changelog<<UPSTREAM_CHANGELOG_EOF" >> $GITHUB_OUTPUT
+          echo "$UPSTREAM_CHANGELOG" >> $GITHUB_OUTPUT
+          echo "UPSTREAM_CHANGELOG_EOF" >> $GITHUB_OUTPUT
+
           echo "build_id=$BUILD_ID" >> $GITHUB_OUTPUT
           echo "commit_hash=$COMMIT_HASH" >> $GITHUB_OUTPUT
           echo "build_date=$BUILD_DATE" >> $GITHUB_OUTPUT
@@ -336,6 +374,62 @@ jobs:
           echo "changelog<<CHANGELOG_EOF" >> $GITHUB_OUTPUT
           echo "$CHANGELOG" >> $GITHUB_OUTPUT
           echo "CHANGELOG_EOF" >> $GITHUB_OUTPUT
+
+      - name: Notify newer upstream BepInEx build
+        id: notify-upstream-bepinex
+        if: steps.bepinex-check.outputs.upstream_bepinex_newer == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_BUILD_ID: ${{ steps.bepinex-check.outputs.upstream_build_id }}
+          UPSTREAM_COMMIT_HASH: ${{ steps.bepinex-check.outputs.upstream_commit_hash }}
+          UPSTREAM_BUILD_DATE: ${{ steps.bepinex-check.outputs.upstream_build_date }}
+          UPSTREAM_CHANGELOG: ${{ steps.bepinex-check.outputs.upstream_changelog }}
+        run: |
+          ISSUE_TITLE="chore: upstream BepInEx BE #${UPSTREAM_BUILD_ID} (${UPSTREAM_COMMIT_HASH}) available"
+          EXISTING_NUMBER=$(gh issue list --state all --limit 100 --json number,title | jq -r --arg title "$ISSUE_TITLE" '.[] | select(.title == $title) | .number' | head -1)
+          if [ -n "$EXISTING_NUMBER" ]; then
+            echo "Issue #${EXISTING_NUMBER} already exists for '${ISSUE_TITLE}'; skipping duplicate creation."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import os
+          import textwrap
+
+          template = textwrap.dedent("""\
+          检测到上游 BepInEx Bleeding Edge 新构建，定时任务不会自动升级或发布 `Latest`，请按以下清单人工核验后推进：
+
+          - **Upstream Build**: `#{upstream_id}` (`{upstream_hash}`)
+          - **Build Date**: `{upstream_date}`
+          - **Current Locked**: `BEPINEX_BUILD_ID={locked_id}` (`{locked_hash}`)
+          - **Current Patches**: `Cpp2IL={cpp2il_tag}`, `Il2CppInterop={interop_tag}`, `PLAYER_RELEASE_REV={rev}`
+          - **Changelog**: {upstream_changelog}
+
+          ### Upgrade Checklist
+          1. 核对 `#{upstream_id}` 所引用的 `Cpp2IL` 与 `Il2CppInterop` 版本及 ABI，必要时更新补丁分支并发布新 Tag。
+          2. 在 `.github/workflows/update-deps.yml` 中同步更新 `BEPINEX_BUILD_ID`、`BEPINEX_COMMIT_HASH`（及补丁 Tag、`PLAYER_RELEASE_REV`）并推送。
+          3. 手动触发 `workflow_dispatch`（先保持 `promote_latest=false`），由 `VerifyCoreAbi` 校验后发布 **Prerelease**。
+          4. 本地执行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-and-promote-release.ps1 -Tag bepinex-be.{upstream_id}-ktc.<rev> -Promote` 完成实机冷启动验证并转正 `Latest`。
+          5. 同步更新下游 `RoyalRegalia` 仓库子模块及 `BrandConstants` 中的 BepInEx 版本与链接。
+          """)
+
+          body = template.format(
+              upstream_id=os.environ["UPSTREAM_BUILD_ID"],
+              upstream_hash=os.environ["UPSTREAM_COMMIT_HASH"],
+              upstream_date=os.environ["UPSTREAM_BUILD_DATE"],
+              upstream_changelog=os.environ.get("UPSTREAM_CHANGELOG", "").strip() or "_(none)_",
+              locked_id=os.environ["BEPINEX_BUILD_ID"],
+              locked_hash=os.environ["BEPINEX_COMMIT_HASH"],
+              cpp2il_tag=os.environ["CPP2IL_PATCH_TAG"],
+              interop_tag=os.environ["IL2CPPINTEROP_PATCH_TAG"],
+              rev=os.environ["PLAYER_RELEASE_REV"],
+          )
+
+          with open("/tmp/upstream-bepinex-issue.md", "w", encoding="utf-8") as f:
+              f.write(body)
+          PY
+
+          gh issue create --title "$ISSUE_TITLE" --body-file /tmp/upstream-bepinex-issue.md
 
       - name: Download and update IL2CPP core
         id: update-il2cpp-core
@@ -503,13 +597,26 @@ jobs:
           \`${SHA256}\`  \`${ZIP_NAME}\`
           EOF
 
+          PROMOTE_LATEST="${{ github.event.inputs.promote_latest }}"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "${ZIP_NAME}" --clobber
             gh release edit "$TAG_NAME" --notes-file player-release-notes.md
+            if [ "$PROMOTE_LATEST" = "true" ]; then
+              gh release edit "$TAG_NAME" --prerelease=false --latest
+            fi
           else
-            gh release create "$TAG_NAME" "${ZIP_NAME}" \
-              --title "BepInEx 6.0.0-be.${BUILD_ID} KTC Fix (ktc.${PLAYER_RELEASE_REV})" \
-              --notes-file player-release-notes.md
+            if [ "$PROMOTE_LATEST" = "true" ]; then
+              gh release create "$TAG_NAME" "${ZIP_NAME}" \
+                --latest \
+                --title "BepInEx 6.0.0-be.${BUILD_ID} KTC Fix (ktc.${PLAYER_RELEASE_REV})" \
+                --notes-file player-release-notes.md
+            else
+              gh release create "$TAG_NAME" "${ZIP_NAME}" \
+                --prerelease \
+                --title "BepInEx 6.0.0-be.${BUILD_ID} KTC Fix (ktc.${PLAYER_RELEASE_REV})" \
+                --notes-file player-release-notes.md
+              echo "::notice::Published ${TAG_NAME} as prerelease. Verify locally and promote with: scripts/verify-and-promote-release.ps1 -Tag ${TAG_NAME} -Promote"
+            fi
           fi
 
       # ============================================================
