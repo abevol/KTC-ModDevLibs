@@ -19,9 +19,9 @@ jobs:
       BEPINEX_CLI_VERSION: v0.2.0
       CPP2IL_PATCH_TAG: v2022.1.0-ktc.1
       CPP2IL_PATCH_ASSET: Cpp2IL-netstandard2.0-asmresolver-6.0.1.zip
-      IL2CPPINTEROP_PATCH_TAG: v1.6.0-ktc.1
+      IL2CPPINTEROP_PATCH_TAG: v1.6.0-ktc.2
       IL2CPPINTEROP_PATCH_ASSET: Il2CppInterop-net6.0-asmresolver-6.0.1.zip
-      PLAYER_RELEASE_REV: '1'
+      PLAYER_RELEASE_REV: '2'
     permissions:
       contents: write
 
@@ -395,6 +395,8 @@ jobs:
           curl -fsSL "https://github.com/abevol/Il2CppInterop/releases/download/${IL2CPPINTEROP_PATCH_TAG}/${IL2CPPINTEROP_PATCH_ASSET}" -o il2cppinterop-patch.zip
           echo "::endgroup::"
 
+          dotnet build scripts/VerifyCoreAbi/VerifyCoreAbi.csproj -c Release
+
           for target_dir in "BIE6_IL2CPP/core" "il2cpp-full/BepInEx/core"; do
             unzip -qo cpp2il-patch.zip -d "$target_dir/"
             unzip -qo il2cppinterop-patch.zip -d "$target_dir/"
@@ -406,6 +408,8 @@ jobs:
                 exit 1
               fi
             done
+
+            dotnet run --project scripts/VerifyCoreAbi/VerifyCoreAbi.csproj -c Release --no-build -- "$target_dir"
           done
 
           echo "Patches applied to BIE6_IL2CPP/core/ and il2cpp-full/BepInEx/core/"
@@ -477,7 +481,7 @@ jobs:
 
           ### 修复内容
           - **Cpp2IL (\`${CPP2IL_PATCH_TAG}\`)**: 支持 IL2CPP Metadata v39+，修复 \`Haglet-Assembly-CSharp-02.dll\` 中属性元数据缺失导致的 \`Il2CppPropertyDefinition.get_RawPropertyType()\` 空引用崩溃。
-          - **Il2CppInterop (\`${IL2CPPINTEROP_PATCH_TAG}\`)**: 同步上游 Unity 6000.3+ 结构体与修复（对齐 \`AsmResolver 6.0.1\`），附带 \`GenericMethod::GetMethod\` 签名增强及 BepInEx #${BUILD_ID} 二进制兼容适配。
+          - **Il2CppInterop (\`${IL2CPPINTEROP_PATCH_TAG}\`)**: 同步上游 Unity 6000.3+ 结构体与修复（对齐 \`AsmResolver 6.0.1\`），原生适配 BepInEx #${BUILD_ID}（\`AssetRipper.Primitives.UnityVersion\`），并保留 \`GenericMethod::GetMethod\` 签名增强。
 
           ### 安装说明
           1. 下载下方 \`${ZIP_NAME}\`。
@@ -493,7 +497,7 @@ jobs:
 
           ### Included Patches
           - **Cpp2IL (\`${CPP2IL_PATCH_TAG}\`)**: Supports IL2CPP Metadata v39+ and adds null-safety guards for \`Il2CppPropertyDefinition.RawPropertyType\` / \`AsmResolverAssemblyPopulator\`.
-          - **Il2CppInterop (\`${IL2CPPINTEROP_PATCH_TAG}\`)**: Synced with upstream Unity 6000.3+ fixes (\`AsmResolver 6.0.1\`), \`GenericMethod::GetMethod\` signatures, and BepInEx #${BUILD_ID} compatibility shim.
+          - **Il2CppInterop (\`${IL2CPPINTEROP_PATCH_TAG}\`)**: Synced with upstream Unity 6000.3+ fixes (\`AsmResolver 6.0.1\`), native BepInEx #${BUILD_ID} (\`AssetRipper.Primitives.UnityVersion\`) ABI, and \`GenericMethod::GetMethod\` signatures.
 
           ### Checksum (SHA256)
           \`${SHA256}\`  \`${ZIP_NAME}\`

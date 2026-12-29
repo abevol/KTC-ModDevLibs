@@ -10,3 +10,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Build outputs for helper scripts
+scripts/**/bin/
+scripts/**/obj/

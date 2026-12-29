@@ -31,13 +31,13 @@
 
 - **补丁位置**：
   - `Il2CppInterop.Runtime/Injection/Hooks/GenericMethod_GetMethod_Hook.cs`：保留 Unity `2020.3.46f1c1`、`6000.0.61f1` 签名及 Unity 2020 扩展 Xref 扫描回退。
-  - `Il2CppInterop.Runtime/Startup/Il2CppInteropRuntime.cs`：上游 `1.6.0` 将 `RuntimeConfiguration.UnityVersion` 改为 `AssetRipper.Primitives.UnityVersion`，而官方 BepInEx #793 仍传入 `System.Version`；在 `RuntimeConfiguration` 保留 `System.Version` 并在 `Create()` 内转换为 `AssetRipper.Primitives.UnityVersion`（待上游 BepInEx 正式迁移至 `1.6.0+` 后可移除此适配层）。
+  - `Il2CppInterop.Runtime/Startup/Il2CppInteropRuntime.cs`：BepInEx `#794` 已迁移至 `Il2CppInterop 1.6.0`（`AssetRipper.Primitives.UnityVersion`）；`v1.6.0-ktc.2` 已移除旧版 `#793` 的 `System.Version` 适配层，`ktc-patch` 当前仅保留 `GenericMethod_GetMethod_Hook.cs` 补丁。
 - **构建约束**：使用 `global.json` 指定的 `.NET 8.0` SDK 构建；通过 `.github/workflows/ktc-release.yml` 发布 `Il2CppInterop-net6.0-asmresolver-6.0.1.zip`，必须包含运行时新增依赖 `TerraFX.Interop.Windows.dll`（不打包构建期工具 `Il2CppInterop.StructGenerator.dll`）。
 
 ### BepInEx-CLI
 
 - **子模块跟踪**：`.gitmodules` 指向 `abevol/Cpp2IL` 与 `abevol/Il2CppInterop` 的 `ktc-patch` 分支。
-- **联动要求**：每当 `Cpp2IL` 或 `Il2CppInterop` 升级上游或更新补丁后，必须同步更新 `BepInEx-CLI` 的子模块指针并发布新 Tag，否则 `KTC-ModDevLibs` 阶段一无法解析新版游戏 IL2CPP Metadata。
+- **联动要求**：每当 `Cpp2IL` 或 `Il2CppInterop` 升级上游或更新补丁后，若涉及 `Cpp2IL.Core`、`LibCpp2IL`、`Il2CppInterop.Common` 或 `Il2CppInterop.Generator`，必须同步更新 `BepInEx-CLI` 的子模块指针并发布新 Tag；`BepInEx-CLI` 不引用 `Il2CppInterop.Runtime`，仅修改 `Il2CppInterop.Runtime` 时无需重新发布 CLI。
 - **发布流程**：通过 `.github/workflows/release.yml`（`.NET 10.0` SDK）在推送 `v*` Tag 时产出 `linux-x64` 与 `win-x64` 自包含单文件可执行产物。
 
 ## 标准升级与发布顺序
@@ -58,4 +58,5 @@
 
 - **防止目录被误清空**：`update-deps.yml` 中 `BIE6_IL2CPP/interop/` 与 `BIE6_Mono/Managed/` 必须先写入临时目录并校验关键 DLL（如 `Assembly-CSharp.dll`、`UnityEngine.CoreModule.dll`）存在，校验通过后再替换目标目录。
 - **保持版本与依赖对齐**：`Cpp2IL` 与 `Il2CppInterop` 必须共用同一版本的 `AsmResolver`（当前为 `6.0.1`），禁止将旧补丁直接覆盖新版 BepInEx。
+- **静态 ABI 校验强拦截**：`scripts/VerifyCoreAbi`（基于 `AsmResolver.DotNet 6.0.1`）在 `update-deps.yml` 应用补丁后对 `BIE6_IL2CPP/core` 与 `il2cpp-full/BepInEx/core` 校验残留文件、必需程序集、版本兼容性及跨程序集 `TypeReference`/`MemberReference` 解析；任意 ABI 失配会直接中断工作流，阻止提交和发布 Release。
 - **核心目录与仓库清洁度**：`BIE6_IL2CPP/core/` 中严禁残留 `*.deps.json`、`System.*.dll` 与 `Il2CppInterop.StructGenerator.dll`；玩家用整包 Zip 仅通过 GitHub Release 分发，严禁提交进 Git 仓库，临时日志（如 `docs/logs/`）也不得纳入提交。
